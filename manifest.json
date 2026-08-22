@@ -1,0 +1,9 @@
+{
+  "id": "dropbox-mirror-sync",
+  "name": "Dropbox Mirror Sync",
+  "version": "0.5.1",
+  "minAppVersion": "1.4.0",
+  "description": "Dropbox push, pull, and two-way sync with deletion propagation.",
+  "author": "rk009",
+  "isDesktopOnly": false
+}

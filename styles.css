@@ -1,0 +1,19 @@
+.dropbox-mirror-sync-status {
+  margin-top: 0.75rem;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+}
+
+.dropbox-mirror-sync-danger {
+  color: var(--text-error);
+}
+
+.dropbox-mirror-sync-auth-url {
+  margin: 0.75rem 0;
+  overflow-wrap: anywhere;
+}
+
+.dropbox-mirror-sync-auth-url a {
+  display: block;
+  margin: 0.5rem 0;
+}
