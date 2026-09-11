@@ -575,9 +575,32 @@ class DropboxMirrorSyncSettingTab extends PluginSettingTab {
       .addOption("bidirectional", "Two-way")
       .setValue(this.plugin.settings.mode)
       .onChange(async v => { this.plugin.settings.mode = v; await this.plugin.saveSettings(); }));
-    new Setting(containerEl).setName("Exclude .obsidian").setDesc("Recommended. Plugin settings, themes, and workspace state will not be synced.").addToggle(t => t
+    new Setting(containerEl).setName("Exclude .obsidian").setDesc("Recommended. Plugin settings, themes, and workspace state will not be synced. Sync history and credentials are always excluded.").addToggle(t => t
       .setValue(this.plugin.settings.excludeObsidian)
-      .onChange(async v => { this.plugin.settings.excludeObsidian = v; this.plugin.settings.syncState = null; await this.plugin.saveSettings(); }));
+      .onChange(async v => {
+        if (this.plugin.syncing) {
+          t.setValue(this.plugin.settings.excludeObsidian);
+          new Notice("同期が完了してから設定を変更してください。");
+          return;
+        }
+        this.plugin.settings.excludeObsidian = v;
+        const state = this.plugin.settings.syncState;
+        if (state) {
+          const keepOutsideObsidian = entries => Object.fromEntries(
+            Object.entries(entries || {}).filter(([path]) => {
+              const p = key(path);
+              return p !== ".obsidian" && !p.startsWith(".obsidian/");
+            })
+          );
+          this.plugin.settings.syncState = {
+            ...state,
+            local: keepOutsideObsidian(state.local),
+            remote: keepOutsideObsidian(state.remote),
+            localPhysical: keepOutsideObsidian(state.localPhysical)
+          };
+        }
+        await this.plugin.saveSettings();
+      }));
     new Setting(containerEl).setName("Test connection").addButton(b => b.setButtonText("Test").onClick(async () => {
       b.setDisabled(true);
       try { new Notice(`Dropbox connected: ${await this.plugin.testConnection()}`); }
