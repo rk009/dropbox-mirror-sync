@@ -1,6 +1,6 @@
 "use strict";
 
-const { Plugin, PluginSettingTab, Setting, Notice, requestUrl } = require("obsidian");
+const { Plugin, PluginSettingTab, Setting, Notice, requestUrl, Platform } = require("obsidian");
 
 const DEFAULT_SETTINGS = {
   appKey: "",
@@ -8,18 +8,25 @@ const DEFAULT_SETTINGS = {
   refreshToken: "",
   accessToken: "",
   excludeObsidian: true,
+  excludedFiles: [
+    ".obsidian/plugins/image-deck/data.json",
+    ".obsidian/plugins/plain-text-editor/data.json"
+  ],
   mode: "bidirectional",
   lastSyncAt: "",
   syncState: null,
   oauthVerifier: "",
   oauthState: "",
-  remoteRoot: ""
+  remoteRoot: "",
+  concurrency: Platform.isMobile ? 4 : 6
 };
 
 const API = "https://api.dropboxapi.com/2";
 const CONTENT = "https://content.dropboxapi.com/2";
 const OWN_DATA = ".obsidian/plugins/dropbox-mirror-sync/data.json";
-const SYNC_CONCURRENCY = 5;
+const API_REQUEST_TIMEOUT_MS = 45_000;
+const CONTENT_REQUEST_TIMEOUT_MS = 120_000;
+const MAX_RETRY_DELAY_MS = 30_000;
 const OAUTH_CALLBACK = "obsidian://dropbox-mirror-sync-auth";
 
 function norm(path) {
@@ -42,18 +49,61 @@ function retryDelayMs(res, attempt) {
     ? bodySeconds * 1000
     : Number.isFinite(headerSeconds) && headerSeconds >= 0 ? headerSeconds * 1000 : 0;
   const backoffMs = 500 * (2 ** attempt);
-  return Math.max(requestedMs, backoffMs) + Math.floor(Math.random() * 250);
+  return Math.min(MAX_RETRY_DELAY_MS, Math.max(requestedMs, backoffMs) + Math.floor(Math.random() * 250));
 }
-async function forEachConcurrent(items, concurrency, worker) {
+
+class DropboxRequestTimeoutError extends Error {
+  constructor(label, timeoutMs) {
+    super(`${label} timed out after ${Math.round(timeoutMs / 1000)} seconds.`);
+    this.name = "DropboxRequestTimeoutError";
+  }
+}
+
+async function requestWithTimeout(options, label, timeoutMs) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new DropboxRequestTimeoutError(label, timeoutMs)),
+      timeoutMs
+    );
+  });
+  try {
+    return await Promise.race([requestUrl(options), timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function requestWithRetry(options, label, timeoutMs, attempts) {
+  let lastError;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      const res = await requestWithTimeout(options, label, timeoutMs);
+      if (res.status !== 429 && res.status < 500) return res;
+      lastError = new Error(`${label} failed (${res.status}): ${res.text}`);
+      if (attempt + 1 < attempts) await sleep(retryDelayMs(res, attempt));
+    } catch (error) {
+      lastError = error;
+      if (attempt + 1 >= attempts) throw error;
+      await sleep(retryDelayMs(null, attempt));
+    }
+  }
+  throw lastError || new Error(`${label} failed after retries.`);
+}
+
+async function forEachConcurrent(items, concurrency, worker, onComplete) {
   let next = 0;
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
     while (true) {
       const index = next++;
       if (index >= items.length) return;
       await worker(items[index], index);
+      onComplete?.(items[index], index);
     }
   });
-  await Promise.all(workers);
+  const results = await Promise.allSettled(workers);
+  const failed = results.find(result => result.status === "rejected");
+  if (failed) throw failed.reason;
 }
 function secondPrecision(ms) { return Math.floor(Number(ms || 0) / 1000) * 1000; }
 async function sha256(data) {
@@ -80,6 +130,7 @@ function dropboxApiArg(value) {
 class DropboxMirrorSync extends Plugin {
   async onload() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    this.setExcludedFiles(this.settings.excludedFiles);
     const remoteRoot = this.dropboxRoot();
     if (this.settings.remoteRoot !== remoteRoot) {
       this.settings.remoteRoot = remoteRoot;
@@ -88,8 +139,10 @@ class DropboxMirrorSync extends Plugin {
       await this.saveSettings();
     }
     this.syncing = false;
-    this.dropboxWriteTail = Promise.resolve();
     this.downloadedLogicalTimes = new Map();
+    this.syncNotice = null;
+    this.syncProgress = null;
+    this.syncLog = null;
     this.statusBarItem = this.addStatusBarItem();
     this.registerObsidianProtocolHandler("dropbox-mirror-sync-auth", params => this.finishOAuth(params));
     this.addRibbonIcon("refresh-cw", "Dropbox sync", () => this.sync(this.settings.mode));
@@ -103,24 +156,38 @@ class DropboxMirrorSync extends Plugin {
 
   async saveSettings() { await this.saveData(this.settings); }
 
-  async withDropboxWrite(worker) {
-    const previous = this.dropboxWriteTail;
-    let release;
-    this.dropboxWriteTail = new Promise(resolve => { release = resolve; });
-    await previous;
-    try { return await worker(); }
-    finally { release(); }
+  showSyncStatus(action, path = "", current = 0, total = 0, log = this.syncLog) {
+    if (this.syncProgress) {
+      current = this.syncProgress.completed;
+      total = this.syncProgress.total;
+    }
+    const progress = total ? ` ${current}/${total}` : "";
+    const transfers = log
+      ? `\n↑${log.uploaded} ↓${log.downloaded} cloud−${log.remoteDeleted} local−${log.localDeleted}`
+      : "";
+    const file = path ? `\n${path}` : "";
+    const message = `Dropbox: ${action}${progress}${transfers}${file}`;
+    this.statusBarItem.setText(`Dropbox: ${action}${progress}`);
+    this.statusBarItem.setAttr("title", message);
+    this.syncNotice?.setMessage(message);
   }
 
-  showSyncStatus(action, _path = "", current = 0, total = 0) {
-    const progress = total ? ` ${current}/${total}` : "";
-    this.statusBarItem.setText(`Dropbox: ${action}${progress}`);
-    this.statusBarItem.setAttr("title", `Dropbox: ${action}${progress}`);
+  beginProgress(total, log) {
+    this.syncProgress = { completed: 0, total };
+    this.syncLog = log;
+  }
+
+  completeProgressItem() {
+    if (!this.syncProgress) return;
+    this.syncProgress.completed++;
+    this.showSyncStatus("同期中");
   }
 
   clearSyncStatus() {
     this.statusBarItem.setText("");
     this.statusBarItem.setAttr("title", "");
+    this.syncProgress = null;
+    this.syncLog = null;
   }
 
   dropboxRoot() { return `/${norm(this.app.vault.getName())}`; }
@@ -159,10 +226,10 @@ class DropboxMirrorSync extends Plugin {
         client_id: this.settings.appKey,
         redirect_uri: OAUTH_CALLBACK
       }).toString();
-      const res = await requestUrl({
+      const res = await requestWithRetry({
         url: "https://api.dropboxapi.com/oauth2/token", method: "POST",
         contentType: "application/x-www-form-urlencoded", body, throw: false
-      });
+      }, "Dropbox OAuth", API_REQUEST_TIMEOUT_MS, 2);
       if (res.status < 200 || res.status >= 300 || !res.json?.access_token) throw new Error(`Token exchange failed (${res.status}): ${res.text}`);
       this.settings.accessToken = res.json.access_token;
       this.settings.refreshToken = res.json.refresh_token || this.settings.refreshToken;
@@ -176,9 +243,23 @@ class DropboxMirrorSync extends Plugin {
     }
   }
 
+  setExcludedFiles(paths) {
+    const files = Array.isArray(paths) ? paths : DEFAULT_SETTINGS.excludedFiles;
+    this.settings.excludedFiles = files.map(path => norm(path.trim())).filter(Boolean);
+    this.excludedFileKeys = new Set(this.settings.excludedFiles.map(key));
+    const state = this.settings.syncState;
+    if (state) {
+      for (const entries of [state.local, state.remote, state.localPhysical]) {
+        if (!entries) continue;
+        for (const path of this.excludedFileKeys) delete entries[path];
+      }
+    }
+  }
+
   included(path) {
     const p = norm(path);
-    if (!p || key(p) === key(OWN_DATA)) return false;
+    const fileKey = key(p);
+    if (!p || fileKey === key(OWN_DATA) || this.excludedFileKeys.has(fileKey)) return false;
     if (this.settings.excludeObsidian && (p === ".obsidian" || p.startsWith(".obsidian/"))) return false;
     return true;
   }
@@ -191,13 +272,13 @@ class DropboxMirrorSync extends Plugin {
         client_id: this.settings.appKey,
         ...(this.settings.appSecret ? { client_secret: this.settings.appSecret } : {})
       }).toString();
-      const res = await requestUrl({
+      const res = await requestWithRetry({
         url: "https://api.dropboxapi.com/oauth2/token",
         method: "POST",
         contentType: "application/x-www-form-urlencoded",
         body,
         throw: false
-      });
+      }, "Dropbox token refresh", API_REQUEST_TIMEOUT_MS, 3);
       if (res.status >= 200 && res.status < 300 && res.json?.access_token) return res.json.access_token;
       throw new Error(`Dropbox token refresh failed (${res.status}): ${res.text}`);
     }
@@ -206,23 +287,16 @@ class DropboxMirrorSync extends Plugin {
   }
 
   async rpc(route, body, token) {
-    for (let attempt = 0; attempt < 6; attempt++) {
-      const res = await requestUrl({
-        url: API + route,
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
-        contentType: "application/json",
-        body: JSON.stringify(body || {}),
-        throw: false
-      });
-      if (res.status === 429 || res.status >= 500) {
-        await sleep(retryDelayMs(res, attempt));
-        continue;
-      }
-      if (res.status < 200 || res.status >= 300) throw new Error(`${route} failed (${res.status}): ${res.text}`);
-      return res.json;
-    }
-    throw new Error(`${route} failed after retries.`);
+    const res = await requestWithRetry({
+      url: API + route,
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      contentType: "application/json",
+      body: JSON.stringify(body || {}),
+      throw: false
+    }, `Dropbox ${route}`, API_REQUEST_TIMEOUT_MS, 4);
+    if (res.status < 200 || res.status >= 300) throw new Error(`${route} failed (${res.status}): ${res.text}`);
+    return res.json;
   }
 
   async listRemote(token) {
@@ -295,40 +369,32 @@ class DropboxMirrorSync extends Plugin {
   async upload(path, token) {
     const data = await this.app.vault.adapter.readBinary(path);
     const stat = await this.app.vault.adapter.stat(path);
-    await this.withDropboxWrite(async () => {
-      for (let attempt = 0; attempt < 7; attempt++) {
-        const res = await requestUrl({
-          url: CONTENT + "/files/upload",
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Dropbox-API-Arg": dropboxApiArg({
-              path: this.dbxPath(path), mode: "overwrite", autorename: false, mute: true,
-              client_modified: new Date(secondPrecision(stat.mtime)).toISOString().replace(/\.\d{3}Z$/, "Z")
-            })
-          },
-          contentType: "application/octet-stream",
-          body: data,
-          throw: false
-        });
-        if (res.status >= 200 && res.status < 300) return;
-        if (res.status === 429 || res.status >= 500) {
-          await sleep(retryDelayMs(res, attempt));
-          continue;
-        }
-        throw new Error(`Upload ${path} failed (${res.status}): ${res.text}`);
-      }
-      throw new Error(`Upload ${path} failed after retries.`);
-    });
+    const res = await requestWithRetry({
+      url: CONTENT + "/files/upload",
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Dropbox-API-Arg": dropboxApiArg({
+          path: this.dbxPath(path), mode: "overwrite", autorename: false, mute: true,
+          client_modified: new Date(secondPrecision(stat.mtime)).toISOString().replace(/\.\d{3}Z$/, "Z")
+        })
+      },
+      contentType: "application/octet-stream",
+      body: data,
+      throw: false
+    }, `Upload ${path}`, CONTENT_REQUEST_TIMEOUT_MS, 3);
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Upload ${path} failed (${res.status}): ${res.text}`);
+    }
   }
 
   async download(path, token, modified) {
-    const res = await requestUrl({
+    const res = await requestWithRetry({
       url: CONTENT + "/files/download",
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Dropbox-API-Arg": dropboxApiArg({ path: this.dbxPath(path) }) },
       throw: false
-    });
+    }, `Download ${path}`, CONTENT_REQUEST_TIMEOUT_MS, 3);
     if (res.status < 200 || res.status >= 300) throw new Error(`Download ${path} failed (${res.status}): ${res.text}`);
     await this.ensureLocalParent(path);
     await this.app.vault.adapter.writeBinary(path, res.arrayBuffer);
@@ -336,10 +402,8 @@ class DropboxMirrorSync extends Plugin {
   }
 
   async deleteRemote(path, token) {
-    await this.withDropboxWrite(async () => {
-      try { await this.rpc("/files/delete_v2", { path: this.dbxPath(path) }, token); }
-      catch (e) { if (!String(e).includes("not_found")) throw e; }
-    });
+    try { await this.rpc("/files/delete_v2", { path: this.dbxPath(path) }, token); }
+    catch (e) { if (!String(e).includes("not_found")) throw e; }
   }
 
   async deleteLocal(path) {
@@ -371,7 +435,8 @@ class DropboxMirrorSync extends Plugin {
   async runPush(local, remote, token, log) {
     const prev = this.previousMaps();
     const keys = [...new Set([...local.keys(), ...remote.keys()])];
-    await forEachConcurrent(keys, SYNC_CONCURRENCY, async (k, index) => {
+    this.beginProgress(keys.length, log);
+    await forEachConcurrent(keys, this.settings.concurrency, async (k, index) => {
       const file = local.get(k), r = remote.get(k);
       const path = file?.path || r?.path || k;
       this.showSyncStatus("Scan", path, index + 1, keys.length);
@@ -384,13 +449,14 @@ class DropboxMirrorSync extends Plugin {
         this.showSyncStatus("Upload", file.path, index + 1, keys.length);
         await this.upload(file.path, token); log.uploaded++;
       }
-    });
+    }, () => this.completeProgressItem());
   }
 
   async runPull(local, remote, token, log) {
     const prev = this.previousMaps();
     const keys = [...new Set([...local.keys(), ...remote.keys()])];
-    await forEachConcurrent(keys, SYNC_CONCURRENCY, async (k, index) => {
+    this.beginProgress(keys.length, log);
+    await forEachConcurrent(keys, this.settings.concurrency, async (k, index) => {
       const file = remote.get(k), l = local.get(k);
       const path = file?.path || l?.path || k;
       this.showSyncStatus("Scan", path, index + 1, keys.length);
@@ -403,13 +469,17 @@ class DropboxMirrorSync extends Plugin {
         this.showSyncStatus("Download", file.path, index + 1, keys.length);
         await this.download(file.path, token, file.modified); log.downloaded++;
       }
-    });
+    }, () => this.completeProgressItem());
   }
 
   async runBidirectional(local, remote, token, log) {
     const prev = this.previousMaps();
-    const keys = new Set([...local.keys(), ...remote.keys(), ...Object.keys(prev.local), ...Object.keys(prev.remote)]);
-    await forEachConcurrent([...keys], SYNC_CONCURRENCY, async (k, arrayIndex) => {
+    const keys = new Set([...local.keys(), ...remote.keys()]);
+    for (const k of [...Object.keys(prev.local), ...Object.keys(prev.remote)]) {
+      if (this.included(k)) keys.add(k);
+    }
+    this.beginProgress(keys.size, log);
+    await forEachConcurrent([...keys], this.settings.concurrency, async (k, arrayIndex) => {
       const index = arrayIndex + 1;
       const l = local.get(k), r = remote.get(k);
       const path = l?.path || r?.path || k;
@@ -462,16 +532,29 @@ class DropboxMirrorSync extends Plugin {
       } else if (!l && r) {
         this.showSyncStatus("Download", r.path, index, keys.size); await this.download(r.path, token, r.modified); log.downloaded++;
       }
-    });
+    }, () => this.completeProgressItem());
   }
 
   async saveSnapshot(token) {
     const [local, remote] = await Promise.all([this.listLocal(), this.listRemote(token)]);
     const previous = this.previousMaps();
     const localState = {}, localPhysical = {}, remoteState = {};
+    if (this.settings.excludeObsidian) {
+      for (const [saved, next] of [
+        [previous.local, localState],
+        [previous.localPhysical, localPhysical],
+        [previous.remote, remoteState]
+      ]) {
+        for (const [k, value] of Object.entries(saved)) {
+          if (k.startsWith(".obsidian/")) next[k] = value;
+        }
+      }
+    }
     for (const [k, f] of local) {
-      const logicalTime = this.downloadedLogicalTimes.get(k) ?? f.modified;
-      localState[k] = `${f.size}:${logicalTime}`;
+      const downloadedTime = this.downloadedLogicalTimes.get(k);
+      localState[k] = downloadedTime === undefined
+        ? this.localFingerprint(f, previous.local[k], previous.localPhysical[k])
+        : `${f.size}:${downloadedTime}`;
       localPhysical[k] = `${f.size}:${f.modified}`;
     }
     for (const [k, f] of remote) remoteState[k] = this.remoteFingerprint(f);
@@ -503,8 +586,8 @@ class DropboxMirrorSync extends Plugin {
     if (this.syncing) return new Notice("Dropbox sync is already running.");
     this.syncing = true;
     this.downloadedLogicalTimes.clear();
-    this.showSyncStatus("Listing");
-    const notice = new Notice(`Dropbox ${mode} sync started…`, 0);
+    this.syncNotice = new Notice("Dropbox: 同期を開始しています…", 0);
+    this.showSyncStatus("ローカルとDropboxを確認中");
     const log = { uploaded: 0, downloaded: 0, remoteDeleted: 0, localDeleted: 0 };
     try {
       const token = await this.getAccessToken();
@@ -512,13 +595,16 @@ class DropboxMirrorSync extends Plugin {
       if (mode === "push") await this.runPush(local, remote, token, log);
       else if (mode === "pull") await this.runPull(local, remote, token, log);
       else await this.runBidirectional(local, remote, token, log);
-      this.showSyncStatus("Saving");
+      this.syncProgress = null;
+      this.showSyncStatus("同期履歴を保存中", "", 0, 0, log);
       await this.saveSnapshot(token);
-      notice.hide();
+      this.syncNotice.hide();
+      this.syncNotice = null;
       new Notice(`Dropbox sync complete: ↑${log.uploaded} ↓${log.downloaded} cloud−${log.remoteDeleted} local−${log.localDeleted}`, 8000);
     } catch (error) {
       console.error("Dropbox Mirror Sync", error);
-      notice.hide();
+      this.syncNotice?.hide();
+      this.syncNotice = null;
       new Notice(`Dropbox sync failed: ${error.message || error}`, 12000);
     } finally {
       this.syncing = false;
@@ -529,53 +615,56 @@ class DropboxMirrorSync extends Plugin {
 
 class DropboxMirrorSyncSettingTab extends PluginSettingTab {
   constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
-  display() {
-    const { containerEl } = this;
-    containerEl.empty();
-    containerEl.createEl("h2", { text: "Dropbox Mirror Sync" });
-    containerEl.createEl("p", { text: "Use a Dropbox app with App folder access and files.metadata.read/files.content.read/files.content.write/account_info.read scopes." });
-    new Setting(containerEl).setName("Dropbox app key").setDesc("Required when using a refresh token.").addText(t => t
+  getSettingDefinitions() {
+    const connection = { type: "group", items: [] };
+    const sync = { type: "group", heading: "同期設定", items: [] };
+    const history = { type: "group", heading: "同期と履歴", items: [] };
+    const row = (name, desc, configure) => ({
+      name, desc, render: setting => { configure(setting); }
+    });
+
+    connection.items.push(row("Dropbox app key", "Required when using a refresh token.", setting => setting.addText(t => t
       .setPlaceholder("App key").setValue(this.plugin.settings.appKey)
-      .onChange(async v => { this.plugin.settings.appKey = v.trim(); await this.plugin.saveSettings(); }));
-    const oauthBox = containerEl.createDiv({ cls: "dropbox-mirror-sync-oauth" });
+      .onChange(async v => { this.plugin.settings.appKey = v.trim(); await this.plugin.saveSettings(); }))));
     const connected = Boolean(this.plugin.settings.refreshToken || this.plugin.settings.accessToken);
     if (connected) {
-      new Setting(oauthBox).setName("Dropbox認証").setDesc("Dropboxとの接続を解除します。").addButton(b => b
+      connection.items.push(row("Dropbox認証", "Dropboxとの接続を解除します。", setting => setting.addButton(b => b
         .setWarning().setButtonText("認証を解除").onClick(async () => {
           if (!confirm("Dropboxとの接続を解除しますか？")) return;
           b.setDisabled(true);
           try {
             await this.plugin.disconnectDropbox();
             new Notice("Dropboxの認証を解除しました。", 8000);
-            this.display();
+            if (typeof this.update === "function") this.update();
+            else this.display();
           } catch (e) {
             new Notice(`認証解除に失敗しました: ${e.message || e}`, 12000);
             b.setDisabled(false);
           }
-        }));
+        }))));
     } else {
-    new Setting(oauthBox).setName("Dropbox認証").setDesc(`Dropbox App ConsoleのRedirect URIに ${OAUTH_CALLBACK} を登録してから実行してください。`).addButton(b => b
+      connection.items.push(row("Dropbox認証", `Dropbox App ConsoleのRedirect URIに ${OAUTH_CALLBACK} を登録してから実行してください。`, authSetting => authSetting.addButton(b => b
       .setCta().setButtonText("認証URLを表示").onClick(async () => {
         try {
           const url = await this.plugin.createOAuthUrl();
-          const old = oauthBox.querySelector(".dropbox-mirror-sync-auth-url");
+          const old = authSetting.infoEl.querySelector(".dropbox-mirror-sync-auth-url");
           if (old) old.remove();
-          const area = oauthBox.createDiv({ cls: "dropbox-mirror-sync-auth-url" });
+          const area = authSetting.infoEl.createDiv({ cls: "dropbox-mirror-sync-auth-url" });
           area.createEl("div", { text: "次のURLをクリックしてDropboxで許可してください：" });
           area.createEl("a", { text: url, href: url, cls: "external-link" });
           area.createEl("button", { text: "URLをコピー" }).onclick = async () => {
             await navigator.clipboard.writeText(url); new Notice("認証URLをコピーしました。");
           };
         } catch (e) { new Notice(e.message || String(e), 8000); }
-      }));
+      }))));
     }
-    new Setting(containerEl).setName("Sync mode").addDropdown(d => d
+    sync.items.push(row("Sync mode", "", setting => setting.addDropdown(d => d
       .addOption("push", "Push (local → Dropbox)")
       .addOption("pull", "Pull (Dropbox → local)")
       .addOption("bidirectional", "Two-way")
       .setValue(this.plugin.settings.mode)
-      .onChange(async v => { this.plugin.settings.mode = v; await this.plugin.saveSettings(); }));
-    new Setting(containerEl).setName("Exclude .obsidian").setDesc("Recommended. Plugin settings, themes, and workspace state will not be synced. Sync history and credentials are always excluded.").addToggle(t => t
+      .onChange(async v => { this.plugin.settings.mode = v; await this.plugin.saveSettings(); }))));
+    sync.items.push(row("Exclude .obsidian", "Recommended. Plugin settings, themes, and workspace state will not be synced. Sync history and credentials are always excluded.", setting => setting.addToggle(t => t
       .setValue(this.plugin.settings.excludeObsidian)
       .onChange(async v => {
         if (this.plugin.syncing) {
@@ -584,35 +673,62 @@ class DropboxMirrorSyncSettingTab extends PluginSettingTab {
           return;
         }
         this.plugin.settings.excludeObsidian = v;
-        const state = this.plugin.settings.syncState;
-        if (state) {
-          const keepOutsideObsidian = entries => Object.fromEntries(
-            Object.entries(entries || {}).filter(([path]) => {
-              const p = key(path);
-              return p !== ".obsidian" && !p.startsWith(".obsidian/");
-            })
-          );
-          this.plugin.settings.syncState = {
-            ...state,
-            local: keepOutsideObsidian(state.local),
-            remote: keepOutsideObsidian(state.remote),
-            localPhysical: keepOutsideObsidian(state.localPhysical)
-          };
-        }
         await this.plugin.saveSettings();
-      }));
-    new Setting(containerEl).setName("Test connection").addButton(b => b.setButtonText("Test").onClick(async () => {
+      }))));
+    sync.items.push(row("除外ファイル", "Vaultからの相対パスを1行に1つ入力してください。すべての同期モードで転送と削除から除外します。設定は端末ごとに保存されます。", setting => setting.addTextArea(text => {
+        const current = () => this.plugin.settings.excludedFiles.join("\n");
+        text.setValue(current());
+        setting.setClass("dropbox-mirror-sync-exclusions");
+        text.inputEl.rows = Platform.isMobile ? 3 : 4;
+        if (!Platform.isMobile) text.inputEl.cols = 44;
+        text.inputEl.addEventListener("change", async () => {
+          if (this.plugin.syncing) {
+            text.setValue(current());
+            new Notice("同期が完了してから設定を変更してください。");
+            return;
+          }
+          this.plugin.setExcludedFiles(text.getValue().split(/\r?\n/));
+          text.setValue(current());
+          await this.plugin.saveSettings();
+        });
+      })));
+    sync.items.push(row("同時処理数", "携帯版は4を推奨。端末が不安定になる場合は2以下にしてください。", setting => setting.addDropdown(d => {
+      for (let n = 1; n <= 8; n++) d.addOption(String(n), String(n));
+      return d.setValue(String(this.plugin.settings.concurrency)).onChange(async value => {
+        this.plugin.settings.concurrency = Number(value);
+        await this.plugin.saveSettings();
+      });
+    })));
+    history.items.push(row("Test connection", "", setting => setting.addButton(b => b.setButtonText("Test").onClick(async () => {
       b.setDisabled(true);
       try { new Notice(`Dropbox connected: ${await this.plugin.testConnection()}`); }
       catch (e) { new Notice(`Connection failed: ${e.message || e}`, 10000); }
       finally { b.setDisabled(false); }
-    }));
-    new Setting(containerEl).setName("Run sync now").addButton(b => b.setCta().setButtonText("Sync").onClick(() => this.plugin.sync(this.plugin.settings.mode)));
-    new Setting(containerEl).setName("Reset sync history").setDesc("The next two-way sync becomes a safe first sync and will not propagate deletions.").addButton(b => b
+    }))));
+    history.items.push(row("Run sync now", "", setting => setting.addButton(b => b.setCta().setButtonText("Sync").onClick(() => this.plugin.sync(this.plugin.settings.mode)))));
+    history.items.push(row("Reset sync history", "The next two-way sync becomes a safe first sync and will not propagate deletions.", setting => setting.addButton(b => b
       .setWarning().setButtonText("Reset").onClick(async () => {
         this.plugin.settings.syncState = null; await this.plugin.saveSettings(); new Notice("Sync history reset.");
-      }));
-    containerEl.createDiv({ cls: "dropbox-mirror-sync-status", text: this.plugin.settings.lastSyncAt ? `Last sync: ${new Date(this.plugin.settings.lastSyncAt).toLocaleString()}` : "Not synced yet." });
+      }))));
+    history.items.push({
+      name: "Last sync",
+      desc: this.plugin.settings.lastSyncAt
+        ? new Date(this.plugin.settings.lastSyncAt).toLocaleString()
+        : "Not synced yet."
+    });
+    return [connection, sync, history];
+  }
+
+  display() {
+    const { containerEl } = this;
+    containerEl.empty();
+    for (const group of this.getSettingDefinitions()) {
+      if (group.heading) new Setting(containerEl).setName(group.heading).setHeading();
+      for (const item of group.items) {
+        const setting = new Setting(containerEl).setName(item.name).setDesc(item.desc);
+        item.render?.(setting);
+      }
+    }
   }
 }
 

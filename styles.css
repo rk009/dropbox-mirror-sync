@@ -1,7 +1,28 @@
-.dropbox-mirror-sync-status {
-  margin-top: 0.75rem;
-  color: var(--text-muted);
-  white-space: pre-wrap;
+body.is-mobile .setting-item.dropbox-mirror-sync-exclusions {
+  display: block;
+  height: auto;
+}
+
+body.is-mobile .dropbox-mirror-sync-exclusions .setting-item-info,
+body.is-mobile .dropbox-mirror-sync-exclusions .setting-item-control {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+}
+
+body.is-mobile .dropbox-mirror-sync-exclusions .setting-item-control {
+  margin-top: var(--size-4-2);
+}
+
+body.is-mobile .dropbox-mirror-sync-exclusions textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 0;
+  margin: 0;
 }
 
 .dropbox-mirror-sync-danger {
